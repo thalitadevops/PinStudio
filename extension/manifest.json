@@ -1,7 +1,7 @@
-﻿{
+{
   "manifest_version": 3,
   "name": "PinStudio",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Selecione Pins e importe v\u00eddeos autorizados para o editor local.",
   "permissions": [
     "activeTab",

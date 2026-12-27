@@ -74,6 +74,39 @@ async function download(p,signal){
   return await getBlob(fresh,signal,progress);
  }
 }
+// Runs in an isolated Chrome world, on the local editor only. Never return the UI token.
+async function issueTicket(){
+ if(location.origin!=='http://127.0.0.1:8765'||location.pathname!=='/')return {error:'page'};
+ const options={cache:'no-store',redirect:'error',signal:AbortSignal.timeout(5000)};
+ try{
+  const session=await fetch('/api/session',options);
+  if(!session.ok)return {error:'session'};
+  const {token}=await session.json();
+  const response=await fetch('/api/pair-ticket',{...options,method:'POST',
+   headers:{'X-PinStudio-Token':token,'X-PinStudio-Extension':chrome.runtime.id}});
+  if(!response.ok)return {error:response.status};
+  return {ticket:(await response.json()).ticket};
+ }catch{return {error:'offline'}}
+}
+async function editorTicket(signal){
+ const tabs=await chrome.tabs.query({url:'http://127.0.0.1/*'});
+ const editor=tabs.find(t=>t.url?.split(/[?#]/)[0]===LOCAL+'/')
+   ||await chrome.tabs.create({url:LOCAL+'/',active:false});
+ for(let i=0;i<15;i++){
+  signal.throwIfAborted();
+  const tab=await chrome.tabs.get(editor.id);
+  if(tab.status==='complete'&&tab.url?.split(/[?#]/)[0]===LOCAL+'/'){
+   const [frame]=await chrome.scripting.executeScript({target:{tabId:editor.id},world:'ISOLATED',func:issueTicket});
+   const result=frame?.result;
+   if(result?.ticket)return result.ticket;
+   if(result?.error===403)throw Error('O servidor recusou a conexão. Confira se há outra versão da extensão ativa e reinicie o PinStudio.');
+   if(result?.error===400||result?.error===404)throw Error('Servidor desatualizado. Reinicie pelo Iniciar.cmd da pasta Pessoal.');
+   throw Error('Não foi possível conectar ao editor local. Abra o Iniciar.cmd e atualize o editor.');
+  }
+  await pause(400,signal);
+ }
+ throw Error('O editor não carregou. Execute Iniciar.cmd e abra http://127.0.0.1:8765/ neste Chrome.');
+}
 function busy(value){running=value;$('import').disabled=value;$('clear').disabled=value;$('cancel').disabled=!value;draw()}
 $('import').onclick=async()=>{
  if(running)return;
@@ -89,17 +122,11 @@ $('import').onclick=async()=>{
    signal.throwIfAborted();
    if(!await chrome.permissions.contains({origins:ORIGINS}))throw Error('Permissões revogadas. Inicie o lote novamente.');
    $('status').textContent='Conectando ao editor local…';
-   const tabs=await chrome.tabs.query({url:'http://127.0.0.1/*'});
-   let ticket;
-   for(const tab of tabs.filter(t=>t.url===LOCAL+'/')){
-    const result=await chrome.tabs.sendMessage(tab.id,{type:'pair-ticket'},{frameId:0}).catch(()=>null);
-    if(result?.error===403)throw Error('Outra extensão vinculada. Reinicie o PinStudio.');
-    if(result?.ticket){ticket=result.ticket;break}
-   }
-   if(!ticket)throw Error('Abra ou atualize o editor local neste Chrome. Se persistir, reinicie o PinStudio.');
+   const ticket=await editorTicket(signal);
    const pair=await fetch(LOCAL+'/api/pair',{method:'POST',redirect:'error',headers:{'X-PinStudio-Token':ticket},signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])});
    if(!pair.ok)throw Error('O pareamento expirou. Clique em Importar novamente.');
    const {token:session}=await pair.json();const headers={'X-PinStudio-Token':session};
+   $('status').textContent='Editor conectado. Iniciando downloads…';
    let ok=0;const ids=[];
    for(const p of batch){
     if(signal.aborted)break;

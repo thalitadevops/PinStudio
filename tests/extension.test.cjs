@@ -1,4 +1,4 @@
-const test=require('node:test'),assert=require('node:assert/strict'),C=require('../extension/core.js');
+﻿const test=require('node:test'),assert=require('node:assert/strict'),C=require('../extension/core.js');
 test('Pin ID is canonical across Pinterest domains and tracking',()=>{
  const a=C.pin('https://br.pinterest.com/pin/123/?utm_source=test'),b=C.pin('https://www.pinterest.com.br/pin/123/');
  assert.equal(a.id,b.id);assert.equal(a.url,'https://br.pinterest.com/pin/123/');
@@ -48,27 +48,71 @@ test('descriptive Pin links and exact VideoObject identity',()=>{
  assert.deepEqual(C.extractCandidates('123',page(original,original,other),url),[]);
  assert.deepEqual(C.extractCandidates('123',page(slug,original),url),[]);
 });
-test('only the extension queue gets a one-use ticket, never the editor token',async()=>{
+test('queue connects even without a preloaded editor script',async()=>{
  const vm=require('node:vm'),fs=require('node:fs');
- let listener;
- const id='a'.repeat(32),base='chrome-extension://'+id+'/';
- const context={
-  document:{documentElement:{dataset:{}},addEventListener(){}},
-  location:{origin:'http://127.0.0.1:8765'}, AbortSignal,
-  chrome:{runtime:{id,getURL:p=>base+p,onMessage:{addListener:f=>listener=f}}},
-  fetch:async(path,options)=>{
-   if(path==='/api/session')return {ok:true,json:async()=>({token:'ui-only'})};
-   assert.equal(path,'/api/pair-ticket');
-   assert.equal(options.headers['X-PinStudio-Token'],'ui-only');
-   assert.equal(options.headers['X-PinStudio-Extension'],id);
-   return {ok:true,json:async()=>({ticket:'one-use'})};
+ const src=fs.readFileSync(require.resolve('../extension/queue.js'),'utf8');
+ const code=src.slice(src.indexOf('async function issueTicket'),src.indexOf('function busy'));
+ const id='a'.repeat(32),LOCAL='http://127.0.0.1:8765';
+ let opened=0, tabs=[],calls=0;
+ const ctx={AbortSignal,LOCAL,location:new URL(LOCAL),chrome:{runtime:{id},tabs:{
+  query:async()=>tabs,
+  create:async options=>{opened++;assert.equal(options.url,LOCAL+'/');return {id:12}},
+  get:async n=>({id:n,status:'complete',url:LOCAL+'/'})
+ },scripting:{executeScript:async ({target,func,world})=>{
+  assert.equal(target.tabId,12);assert.equal(world,'ISOLATED');return [{result:await func()}];
+ }}},fetch:async(path,options)=>{
+  calls++;
+  if(path==='/api/session')return {ok:true,json:async()=>({token:'ui-only'})};
+  assert.equal(path,'/api/pair-ticket');
+  assert.equal(options.headers['X-PinStudio-Token'],'ui-only');
+  assert.equal(options.headers['X-PinStudio-Extension'],id);
+  return {ok:true,json:async()=>({ticket:'one-use'})};
+ }};
+ vm.runInNewContext(code,ctx);
+ const signal=new AbortController().signal;
+ assert.equal(await ctx.editorTicket(signal),'one-use');
+ tabs=[{id:12,url:LOCAL+'/?from=chrome'}];
+ assert.equal(await ctx.editorTicket(signal),'one-use');
+ assert.equal(opened,1);
+ ctx.location=new URL('https://www.pinterest.com/');
+ assert.equal((await ctx.issueTicket()).error,'page');
+ assert.equal(calls,4);
+});
+test('clicking Import pairs, downloads and uploads without a manual token',async()=>{
+ const vm=require('node:vm'),fs=require('node:fs');
+ const src=fs.readFileSync(require.resolve('../extension/queue.js'),'utf8');
+ const pin={pin:'https://br.pinterest.com/pin/123/'},events=[];
+ const ui={};
+ function element(){return {append(){},replaceChildren(){},checked:true}}
+ const ctx={
+  document:{getElementById:id=>ui[id]??=element(),createElement:element},
+  navigator:{locks:{request:async(name,options,run)=>run({})}},
+  PinStudioCore:C,AbortController,AbortSignal,URLSearchParams,Blob,DOMException,
+  setTimeout:fn=>queueMicrotask(fn),clearTimeout(){},location:{search:''},
+  chrome:{runtime:{sendMessage:async()=>({queue:[pin]})},storage:{onChanged:{addListener(){}}},
+   permissions:{request:async()=>true,contains:async()=>true,remove:async()=>true},
+   tabs:{query:async()=>[{id:1,url:'http://127.0.0.1:8765/'}],create:async()=>({id:2}),
+    get:async id=>({status:'complete',url:id===1?'http://127.0.0.1:8765/':pin.pin}),remove:async()=>{}},
+   scripting:{executeScript:async({target})=>[{result:target.tabId===1?{ticket:'once'}:['https://v1.pinimg.com/example.mp4']}]}
+  },
+  fetch:async(url,options)=>{
+   events.push(new URL(url).pathname);
+   if(url.endsWith('/api/pair')){
+    assert.equal(options.headers['X-PinStudio-Token'],'once');
+    return Response.json({token:'video-only'});
+   }
+   if(url.endsWith('example.mp4')){
+    assert.equal(options.credentials,'omit');assert.equal(options.headers,undefined);
+    return new Response('test',{headers:{'Content-Type':'video/mp4'}});
+   }
+   assert.equal(options.headers['X-PinStudio-Token'],'video-only');
+   assert.equal(await options.body.text(),'test');
+   return Response.json({id:'ok'});
   }
  };
- vm.runInNewContext(fs.readFileSync(require.resolve('../extension/editor.js'),'utf8'),context);
- const m={type:'pair-ticket'};
- assert.equal(listener(m,{id,url:'https://www.pinterest.com/'},assert.fail),undefined);
- assert.equal(listener(m,{id:'b'.repeat(32),url:base+'queue.html'},assert.fail),undefined);
- const result=await new Promise(reply=>listener(m,{id,url:base+'queue.html?editor=1'},reply));
- assert.equal(result.ticket,'one-use');
- assert.equal(result.token,undefined);
+ vm.runInNewContext(src,ctx);
+ await ctx.load();
+ await ui.import.onclick();
+ assert.deepEqual(events,['/api/pair','/example.mp4','/api/import'],ui.status.textContent);
+ assert.match(ui.status.textContent,/1 de 1/);
 });
