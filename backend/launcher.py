@@ -9,6 +9,9 @@ base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__
 os.environ.setdefault("PINSTUDIO_DATA", str(base / "data"))
 import studio
 
+if getattr(sys, "frozen", False):
+    studio.DIST = Path(sys._MEIPASS) / "frontend" / "dist"
+
 
 def launch():
     url = studio.LOCAL + "/"
