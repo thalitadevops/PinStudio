@@ -1,0 +1,27 @@
+﻿{
+  "manifest_version": 3,
+  "name": "PinStudio",
+  "version": "0.2.1",
+  "description": "Selecione Pins e importe v\u00eddeos autorizados para o editor local.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*.pinimg.com/*",
+    "https://*.pinterest.com/*",
+    "https://*.pinterest.com.br/*"
+  ],
+  "content_scripts": [{"matches":["http://127.0.0.1/*"],"js":["editor.js"]}],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  }
+}
+
