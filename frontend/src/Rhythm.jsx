@@ -1,7 +1,7 @@
 ﻿import React,{useState,useRef,useEffect} from 'react';
 import {analyze,montage} from './ritmo.mjs';
 
-export default function Rhythm({projectId,soundtrack,track,videos,busy,connected,importMusic,commit,clips}){
+export default function Rhythm({projectId,soundtrack,track,videos,busy,connected,importMusic,commit,clips,cleared}){
  const [spacing,setSpacing]=useState(1000),pending=useRef(null);
  const [notice,setNotice]=useState('');
  const [fallback,setFallback]=useState(false);
@@ -29,6 +29,15 @@ export default function Rhythm({projectId,soundtrack,track,videos,busy,connected
  }
  latest.current=cut;
  useEffect(()=>{
+  if(cleared){
+   pending.current=null;
+   batchIds.current=null;
+   clearTimeout(timer.current);
+   last.current=null;
+   setNotice('Timeline vazia. Clique em Sincronizar montagem para usar a biblioteca novamente.');
+  }
+ },[cleared]);
+ useEffect(()=>{
   if(!connected||busy||!videos.length)return;
   if(!track){last.current=null;return}
   if(batchIds.current){
@@ -39,6 +48,7 @@ export default function Rhythm({projectId,soundtrack,track,videos,busy,connected
    return;
   }
   if(last.current===key)return;
+  if(last.current===null&&cleared){last.current=key;return}
   if(last.current===null&&clips.length){
    last.current=key;
    setNotice('Para sincronizar os vídeos já adicionados e silenciar o som original, clique em Sincronizar montagem.');
@@ -46,7 +56,7 @@ export default function Rhythm({projectId,soundtrack,track,videos,busy,connected
   }
   const timeout=setTimeout(()=>latest.current(null),pending.current?12000:3200);
   return ()=>clearTimeout(timeout);
- },[key,connected,busy,!!track,clips.length]);
+ },[key,connected,busy,!!track,clips.length,cleared]);
  function open(e){
   clearTimeout(timer.current);
   if(!document.documentElement.dataset.pinStudio||fallback){

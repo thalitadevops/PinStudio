@@ -1,9 +1,10 @@
-﻿import json
+import json
 import os
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.request
 import urllib.error
 import hashlib
@@ -45,6 +46,19 @@ class StudioTest(unittest.TestCase):
         for seconds,expected in [(0.25,2),(1.1,0)]:
             rgb=studio.cmd(["ffmpeg","-v","error","-ss",str(seconds),"-i",str(file),"-frames:v","1","-vf","crop=2:2:360:640,format=rgb24","-f","rawvideo","pipe:1"])
             self.assertEqual(max(range(3),key=lambda i:rgb[i]),expected)
+        before=file.read_bytes()
+        cut=studio.trim_export({"id":out["id"],"start_ms":901,"end_ms":out["duration_ms"]})
+        copy=studio.DATA/"exports"/(cut["id"]+".mp4")
+        self.assertEqual(before,file.read_bytes())
+        self.assertNotEqual(copy,file)
+        duration,v,a=studio.probe_info(copy)
+        self.assertTrue(a)
+        self.assertEqual(int(v["nb_frames"]),20)
+        rgb=studio.cmd(["ffmpeg","-v","error","-i",str(copy),"-frames:v","1","-vf","crop=2:2:360:640,format=rgb24","-f","rawvideo","pipe:1"])
+        self.assertGreater(rgb[0],rgb[2])
+        for start,end in [(500,100),(0,2000),(-1,300)]:
+            with self.assertRaises(studio.Invalid):
+                studio.trim_export({"id":out["id"],"start_ms":start,"end_ms":end})
     def test_original_preserved(self):
         self.assertEqual(studio.source_path(self.a).read_bytes(),self.red.read_bytes())
         self.assertEqual(studio.source_path(self.b).read_bytes(),self.blue.read_bytes())
@@ -78,6 +92,19 @@ class StudioTest(unittest.TestCase):
         mixed=studio.render({**spec,"soundtrack":a["id"],"music_volume":50})
         self.assertLess(rms(quiet),5)
         self.assertGreater(rms(mixed),100)
+        delayed=studio.DATA/"delayed.wav"
+        studio.ff("-i",tone,"-af","adelay=500:all=1",delayed)
+        track=studio.import_media(delayed,"delayed.wav","audio")
+        trimmed={**spec,"soundtrack":track["id"],"music_range":[550,800]}
+        with self.assertRaises(studio.Invalid):
+            studio.validate_project({**trimmed,"music_range":[800,550]})
+        result=studio.render(trimmed)
+        file=studio.DATA/"exports"/(result["id"]+".mp4")
+        raw=studio.cmd(["ffmpeg","-v","error","-i",str(file),"-map","0:a","-f","s16le","-ar","48000","-ac","1","pipe:1"])
+        samples=[abs(v[0]) for v in struct.iter_unpack("<h",raw)]
+        self.assertGreater(max(samples[:9600]),100)
+        self.assertGreater(len(samples),26000)
+        self.assertLess(max(samples[16000:]),10)
     def test_processing_lock(self):
         spec={"clips":[{"asset_id":self.a["id"],"start_ms":0,"end_ms":300}],"format":"vertical720"}
         studio.PROCESS_LOCK.acquire()
@@ -107,6 +134,22 @@ class StudioTest(unittest.TestCase):
             rejected("/api/session",{"Sec-Fetch-Site":"cross-site"})
             self.assertEqual(json.load(req("/api/session"))["token"],studio.TOKEN)
             self.assertEqual(len(json.load(req("/api/assets",ui))),3)
+            route="/api/delete-video/"
+            rejected(route+self.a["id"],{},b"")
+            rejected(route+self.music["id"],ui,b"",400)
+            rejected(route+"../bad",ui,b"",400)
+            sample=studio.DATA/"temporary.mp4"
+            studio.ff("-f","lavfi","-i","color=c=green:s=160x240:d=1",sample)
+            video=studio.import_media(sample,sample.name,"video")
+            with studio.PROCESS_LOCK:
+                rejected(route+video["id"],ui,b"",409)
+            with req(route+video["id"],ui,b"") as response:
+                self.assertEqual(json.load(response)["deleted"],video["id"])
+            self.assertTrue(sample.is_file())
+            self.assertFalse(studio.asset_path(video).exists())
+            self.assertFalse(studio.source_path(video).exists())
+            self.assertFalse((studio.DATA/"assets"/(video["id"]+".json")).exists())
+            self.assertEqual(len(studio.library()),3)
             with req("/media/"+self.a["id"],{"Range":"bytes=0-31"}) as r:
                 self.assertEqual(r.status,206);self.assertEqual(len(r.read()),32)
             rejected("/media/"+self.a["id"],{"Origin":ext})
@@ -144,8 +187,19 @@ class StudioTest(unittest.TestCase):
                 if state["state"]!="running":break
                 time.sleep(.1)
             self.assertEqual(state["state"],"done",state)
+            folder="/api/open-exports"
+            key=state["result"]["id"]
+            with patch.object(studio.subprocess,"Popen") as launch:
+                rejected(folder,{},b"")
+                rejected(folder,accepted,b"")
+                rejected(folder+"/../secret",ui,b"",400)
+                rejected(folder+"/"+"0"*32,ui,b"",404)
+                launch.assert_not_called()
+                with req(folder,ui,b"") as r:self.assertTrue(json.load(r)["ok"])
+                self.assertEqual(launch.call_args.args[0][-1],str(studio.DATA/"exports"))
+                with req(folder+"/"+key,ui,b"") as r:self.assertTrue(json.load(r)["ok"])
+                self.assertEqual(launch.call_args.args[0][1:],["/select,",str(studio.DATA/"exports"/(key+".mp4"))])
             with req(state["result"]["url"]) as r:self.assertEqual(r.status,200)
             with req(state["result"]["preview_url"],{"Range":"bytes=0-31"}) as r:self.assertEqual(r.status,206)
         finally:server.shutdown();server.server_close();studio.PORT=old;studio.PAIRED_ORIGIN=None
 if __name__=="__main__":unittest.main(verbosity=2)
-

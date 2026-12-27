@@ -196,6 +196,13 @@ def validate_project(spec):
     soundtrack=spec.get("soundtrack")
     music=asset(soundtrack) if soundtrack else None
     if music and (music["kind"]!="audio" or not source_path(music).is_file()):raise Invalid("Trilha inválida.")
+    span=spec.get("music_range")
+    if span is not None:
+        if not music or not isinstance(span,list) or len(span)!=2:
+            raise Invalid("Trecho de música inválido.")
+        start=integer(span[0],0,music["duration_ms"])
+        end=integer(span[1],start+100,music["duration_ms"])
+        music["range_ms"]=(start,end)
     volume=integer(spec.get("music_volume",70),0,100)/100
     validated=[];total=0;previous_frames=0
     for c in clips:
@@ -209,7 +216,7 @@ def validate_project(spec):
         frames=(total*30+500)//1000
         validated.append((a,start,frames-previous_frames))
         previous_frames=frames
-    if total>600000:raise Invalid("A montagem pode ter até 10 minutos.")
+    if total>1800000:raise Invalid("A montagem pode ter até 30 minutos.")
     return sizes[fmt],original,music,volume,validated,previous_frames
 
 def append_pcm(writer,path,samples):
@@ -260,9 +267,15 @@ def render(spec,progress=lambda done,total,phase:None):
         final=work/"final.mp4"
         args=[*input_args(joined),*input_args(joined_audio)]
         if music:
-            args+=["-stream_loop","-1",*input_args(source_path(music)),
+            trim=""
+            if "range_ms" in music:
+                start,end=music["range_ms"]
+                trim=f"atrim=start={start/1000:.3f}:end={end/1000:.3f},asetpts=PTS-STARTPTS,"
+            else:
+                args+=["-stream_loop","-1"]
+            args+=[*input_args(source_path(music)),
                    "-filter_complex_threads","2","-filter_complex",
-                   f"[2:a]aresample=48000,aformat=channel_layouts=stereo,volume={volume}[m];[1:a][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[a]",
+                   f"[2:a]{trim}aresample=48000,aformat=channel_layouts=stereo,volume={volume}[m];[1:a][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[a]",
                    "-map","0:v:0","-map","[a]"]
         else:args+=["-map","0:v:0","-map","1:a:0"]
         bounded_ff(final,*args,"-t",f"{total_frames/30:.6f}","-c:v","copy","-c:a","aac","-ar","48000","-ac","2","-map_metadata","-1","-movflags","+faststart")
@@ -272,18 +285,49 @@ def render(spec,progress=lambda done,total,phase:None):
         final.replace(destination)
     return {"id":output_id,"url":f"/output/{output_id}","preview_url":f"/preview-output/{output_id}","duration_ms":round(total_frames*1000/30)}
 
-def start_job(spec):
-    validate_project(spec)
+def trim_export(spec,progress=lambda *args:None):
+    key=spec.get("id")
+    if not isinstance(key,str) or not ID_RE.fullmatch(key):
+        raise Invalid("Exportação inválida.")
+    source=DATA/"exports"/(key+".mp4")
+    if not source.is_file() or source.is_symlink():
+        raise Invalid("Exportação não encontrada.")
+    duration,video,audio=probe_info(source)
+    if not video or not audio:
+        raise Invalid("MP4 incompleto.")
+    limit=round(duration*1000)
+    start=integer(spec.get("start_ms"),0,limit)
+    end=integer(spec.get("end_ms"),start+100,limit)
+    # Exports are 30 fps. Use the same frame boundaries for sound and picture.
+    first=(start*30+500)//1000
+    frames=(end*30+500)//1000-first
+    output_id=uuid.uuid4().hex
+    progress(0,1,"Recortando MP4")
+    with tempfile.TemporaryDirectory(dir=DATA/"temp") as td:
+        final=Path(td)/"cut.mp4"
+        bounded_ff(final,"-ss",f"{first/30:.9f}",*input_args(source),
+                   "-t",f"{frames/30:.9f}","-map","0:v:0","-map","0:a:0",
+                   "-c:v","libx264","-threads","2","-preset","veryfast","-crf","17",
+                   "-c:a","aac","-b:a","192k","-movflags","+faststart")
+        _,v,a=probe_info(final)
+        if not v or not a or int(v.get("nb_frames",0))!=frames:
+            raise Invalid("Recorte incompleto.")
+        final.replace(DATA/"exports"/(output_id+".mp4"))
+    return {"id":output_id,"url":f"/output/{output_id}","preview_url":f"/preview-output/{output_id}","duration_ms":round(frames*1000/30)}
+
+def start_job(spec,trim=False):
+    if not isinstance(spec,dict):raise Invalid("Dados inválidos.")
+    if not trim:validate_project(spec)
     if not PROCESS_LOCK.acquire(False):raise Invalid("Outra importação ou exportação está em andamento.")
     id=uuid.uuid4().hex
     with JOB_LOCK:
         for old in list(JOBS)[:-19]:JOBS.pop(old,None)
-        JOBS[id]={"state":"running","done":0,"total":len(spec["clips"]),"phase":"Preparando"}
+        JOBS[id]={"state":"running","done":0,"total":1 if trim else len(spec["clips"]),"phase":"Preparando"}
     def update(done,total,phase):
         with JOB_LOCK:JOBS[id].update(done=done,total=total,phase=phase)
     def run():
         try:
-            result=render(spec,update)
+            result=trim_export(spec,update) if trim else render(spec,update)
             with JOB_LOCK:JOBS[id].update(state="done",result=result)
         except Exception as e:
             with JOB_LOCK:JOBS[id].update(state="error",error=str(e) if isinstance(e,Invalid) else "Falha local na exportação.")
@@ -413,6 +457,54 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200,{"token":EXT_TOKEN})
         if not self.authorized(allow_extension=url.path=="/api/import"):
             return self.json(403,{"error":"Token ou origem inválidos."})
+        if url.path.startswith("/api/delete-video/"):
+            key=url.path[len("/api/delete-video/"):]
+            if not ID_RE.fullmatch(key):
+                return self.json(400,{"error":"Identificador inválido."})
+            if not PROCESS_LOCK.acquire(False):
+                return self.json(409,{"error":"Aguarde o processamento atual terminar."})
+            try:
+                a=asset(key)
+                if a["kind"]!="video":
+                    return self.json(400,{"error":"Selecione um vídeo."})
+                paths=[asset_path(a),source_path(a),DATA/"assets"/(key+".json")]
+                # Stage all files before deleting so a locked preview leaves the import intact.
+                with tempfile.TemporaryDirectory(dir=DATA/"temp") as folder:
+                    moved=[]
+                    try:
+                        for path in paths:
+                            dest=Path(folder)/path.name
+                            path.rename(dest)
+                            moved.append((path,dest))
+                    except OSError:
+                        for path,dest in reversed(moved):
+                            dest.rename(path)
+                        raise
+            except (Invalid,ValueError,FileNotFoundError):
+                return self.json(404,{"error":"Vídeo não encontrado."})
+            except OSError:
+                return self.json(409,{"error":"Não foi possível excluir. Feche a prévia e tente novamente."})
+            finally:
+                PROCESS_LOCK.release()
+            return self.json(200,{"deleted":key})
+        if url.path=="/api/open-exports" or url.path.startswith("/api/open-exports/"):
+            folder=DATA/"exports"
+            args=[str(Path(os.environ["SystemRoot"])/"explorer.exe")]
+            if url.path=="/api/open-exports":
+                args.append(str(folder))
+            else:
+                key=url.path[len("/api/open-exports/"):]
+                if not ID_RE.fullmatch(key):
+                    return self.json(400,{"error":"Identificador inválido."})
+                video=folder/(key+".mp4")
+                if not video.is_file() or video.is_symlink():
+                    return self.json(404,{"error":"MP4 não encontrado na pasta de exportações."})
+                args.extend(["/select,",str(video)])
+            try:
+                subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            except OSError:
+                return self.json(500,{"error":"Não foi possível abrir o Explorador do Windows."})
+            return self.json(200,{"ok":True})
         if url.path=="/api/pair-ticket":
             origin="chrome-extension://"+self.headers.get("X-PinStudio-Extension","")
             if not EXT_ORIGIN.fullmatch(origin):
@@ -446,9 +538,9 @@ class Handler(BaseHTTPRequestHandler):
                         result=import_media(p,name,kind)
                     return self.json(200,result)
                 finally:PROCESS_LOCK.release()
-            if url.path=="/api/render":
+            if url.path in ("/api/render","/api/trim-export"):
                 if n>65536:raise Invalid("Projeto grande demais.")
-                return self.json(202,{"job_id":start_job(json.loads(self.rfile.read(n)))})
+                return self.json(202,{"job_id":start_job(json.loads(self.rfile.read(n)),trim=url.path=="/api/trim-export")})
             return self.json(404,{"error":"Rota inexistente."})
         except (Invalid,ValueError,TypeError,KeyError) as e:
             return self.json(400,{"error":str(e) if isinstance(e,Invalid) else "Dados inválidos."})

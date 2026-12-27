@@ -43,14 +43,15 @@ export function montage(videos,peaks,duration){
   return cuts;
 }
 
-export async function analyze(track,spacing){
+export async function analyze(track,spacing,range){
   if(!track)throw Error('Escolha uma trilha sonora.');
-  if(track.duration_ms>600000)throw Error('Escolha uma música de até 10 minutos.');
+  const [start,end]=range||[0,track.duration_ms];
+  if(end-start>600000)throw Error('Selecione um trecho de até 10 minutos.');
   const response=await fetch('/media/'+track.id);
   if(!response.ok)throw Error('Não foi possível ler a trilha.');
   const context=new OfflineAudioContext(1,1,8000);
   const audio=await context.decodeAudioData(await response.arrayBuffer());
-  const peaks=detectPeaks(audio.getChannelData(0),audio.sampleRate,spacing);
+  const peaks=detectPeaks(audio.getChannelData(0).subarray(Math.round(start*audio.sampleRate/1000),Math.round(end*audio.sampleRate/1000)),audio.sampleRate,spacing);
   if(!peaks.length)throw Error('Não encontrei picos distintos. Tente outra música ou um intervalo menor.');
   return peaks;
 }

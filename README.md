@@ -1,8 +1,16 @@
-﻿# PinStudio
+# PinStudio
 
 Monte vídeos no Windows com cortes nos picos da música. Importe arquivos do computador ou selecione vídeos autorizados no Pinterest pela extensão do Chrome. A edição e a exportação acontecem no computador.
 
 [Manual ilustrado](docs/USO.md) · [Solução de problemas](docs/USO.md#solução-de-problemas) · [Arquitetura e desenvolvimento](docs/DESENVOLVIMENTO.md) · [Histórico](CHANGELOG.md)
+
+## Executável para Windows
+
+Abra `PinStudio.exe` na pasta do projeto. Ele inicia o editor em http://127.0.0.1:8765/ e abre o navegador padrão. Deixe a janela do servidor aberta enquanto edita. Para encerrar, pressione Ctrl+C nela.
+
+O executável inclui a interface e o Python. Mantenha FFmpeg e FFprobe no PATH ou coloque os dois executáveis em `bin` ao lado do PinStudio. A biblioteca e as exportações ficam em `data`, ao lado do programa. Os projetos ficam no armazenamento local do navegador.
+
+Para gerar o executável a partir do código, use Windows com Python 3.12 e Node.js com npm. No PowerShell, na raiz do repositório, execute primeiro `python -m pip install pyinstaller==6.22.3` e depois `.\Build-Windows.ps1`. O resultado é `PinStudio.exe`.
 
 ![Editor com quatro cortes, trilha de demonstração e áudio original desativado](docs/imagens/editor.png)
 
